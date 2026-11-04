@@ -1,0 +1,4 @@
+# Copy to quotes.private.yaml (git-ignored) for group-specific quotes.
+# Slack user mentions use <@USERID>; custom emoji must exist in your workspace.
+- "Paging <@U0123456789> — no arXiv hits today!"
+- "Our PI looked, but even they found nothing today :custom-emoji:"
