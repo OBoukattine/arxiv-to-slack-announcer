@@ -34,7 +34,8 @@ post_abstract: true   # abstract + matched keywords as a threaded reply
 max_authors: 3        # "A, B, C et al."
 
 # Post a message when the feed has papers but none match.
-# (Weekends/holidays with no arXiv announcement are always skipped silently.)
+# (Weekends are skipped: cron only runs Monday to Friday. On arXiv holidays the
+# channel gets a short explanation instead, see arxiv_holidays below.)
 post_when_empty: true
 empty_message: "No new arXiv papers matched the keywords today."
 quotes:
@@ -52,3 +53,89 @@ quotes:
 
 # Optional: extra quotes (in-jokes, custom emoji, @mentions) kept out of git.
 extra_quotes_file: quotes.private.yaml
+
+# arXiv holidays: no announcement that evening, so no new feed the next morning.
+# Dates from https://info.arxiv.org/help/availability.html (the names are my guess).
+arxiv_holidays:
+  "2026-11-26": Thanksgiving
+  "2026-12-25": Christmas Day
+  "2027-01-01": New Year's Day
+  "2027-01-18": Martin Luther King Jr. Day
+  "2027-02-15": Presidents' Day
+  "2027-05-31": Memorial Day
+  "2027-06-18": Juneteenth (observed)
+  "2027-07-05": Independence Day (observed)
+  "2027-09-06": Labor Day
+  "2027-10-11": Columbus Day
+  "2027-11-11": Veterans Day
+  "2027-11-25": Thanksgiving
+  "2027-12-24": Christmas (observed)
+  "2027-12-31": New Year's Day (observed) 
+
+# Times (UTC) of the second and third check, only used in the messages.
+# Keep in sync with the crontab (06:00 is the first check).
+retry_times_utc: ["08:30", "11:00"]
+
+# Slack reaction on papers with AstroFlash members among the first authors.
+# Emoji name without colons. Surname + first initial are compared, so
+# "C. Bassa", "Cees J. Bassa" and "Cees Bassa" are the same person.
+reaction_emoji: [a-astroflash, tada, purple_heart, party_blob,]
+reaction_top_n: 3          # look at this many first authors
+reaction_min_authors: 1    # how many of them must be on the team
+
+# Alternative spellings that the surname + initial rule doesn't cover.
+author_aliases:
+  "Max Fine": ["A. Max Fine"]
+
+astroflash_team:
+  - Jason Hessels
+  - Benito Marcote
+  - Ziggy Pleunis
+  - Cees Bassa
+  - Zsolt Paragi
+  - Reshma Anna-Thomas
+  - Amanda Cook
+  - Alice Curtin
+  - Nina Gusinskaia
+  - Dante Hewitt
+  - Ayush Pandhi
+  - Inés Pastor-Marazuela
+  - Lauren Rhodes
+  - Rachel Darlinger
+  - Max Fine
+  - Jeff Huang
+  - Nina Kaplina
+  - Affan Khadir
+  - Dirk Kuiper
+  - Rujuta Mokal
+  - Alexandra Moroianu
+  - Nicole Mulyk
+  - Sachin Pradeep
+  - Sylvain Ranguin
+  - Vishwangi Shah
+  - Andreea Șuta
+  - Oliver Wilson
+  - Lars Zwaan
+  - Lucas Kritz
+  - Chloé Legué
+  - Kyle McGregor
+  - Wenke Xia
+  - Lea Yamashiro
+  - Shivani Bhandari
+  - Pragya Chawla
+  - Franz Kirsten
+  - Ninisha Manaswini
+  - Kenzie Nimmo
+  - Lidia Regassa
+  - Dany Vohl
+  - Ny Ando
+  - Syarief Fariz
+  - Akshatha Gopinath
+  - Mariska Hoogkamer
+  - David Konijn
+  - Robert Main
+  - Teresa Matamoro
+  - Omar Ould-Boukattine
+  - Mark Snelders
+  - Ruben van Ruiten
+  - Hugo Veldhuis 

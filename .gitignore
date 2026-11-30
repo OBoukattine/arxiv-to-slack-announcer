@@ -6,3 +6,4 @@ venv/
 .env
 quotes.private.yaml
 .pytest_cache/
+debug/
