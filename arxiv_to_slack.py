@@ -16,7 +16,9 @@ next to this script.
 """
 
 import argparse
+import datetime
 import html
+import json
 import logging
 import os
 import random
@@ -33,6 +35,8 @@ RSS_BASE = "https://rss.arxiv.org/rss/"
 SLACK_TEXT_LIMIT = 3000  # max characters in one Slack text block
 DEBUG_DIR = os.path.join(SCRIPT_DIR, "debug")
 DEBUG_KEEP = 7  # how many saved feed copies to keep
+STATE_DIR = os.path.join(SCRIPT_DIR, "state")
+STATE_KEEP = 30  # how many daily state files to keep
 
 DEFAULT_CONFIG = {
     "categories": ["astro-ph"],
@@ -45,6 +49,8 @@ DEFAULT_CONFIG = {
     "empty_message": "No new arXiv papers matched the keywords today.",
     "quotes": [],
     "extra_quotes_file": None,
+    "arxiv_holidays": {},
+    "retry_times_utc": ["08:30", "11:00"],
 }
 
 
@@ -269,7 +275,104 @@ def send_message(client, channel_id, message, thread_ts=None, test_mode=False):
     time.sleep(1.1)  # Slack allows about one message per second per channel
     return response["ts"]
 
+# --------------------------------------------------------------------------- #
+# Daily state, holidays and feed freshness
+# --------------------------------------------------------------------------- #
+def today_utc():
+    return datetime.datetime.now(datetime.timezone.utc).date()
 
+
+def new_state():
+    return {"done": False, "posted_ids": [], "warning_ts": None}
+
+
+def state_path(day, test_channel):
+    suffix = "-test" if test_channel else ""
+    return os.path.join(STATE_DIR, f"{day.isoformat()}{suffix}.json")
+
+
+def load_state(path):
+    """What earlier runs today already did (empty state on the first run)."""
+    if path and os.path.exists(path):
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    return new_state()
+
+
+def save_state(path, state):
+    if not path:
+        return
+    os.makedirs(STATE_DIR, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(state, f)
+    for name in sorted(os.listdir(STATE_DIR))[:-STATE_KEEP]:
+        os.remove(os.path.join(STATE_DIR, name))
+
+
+def holiday_name(day, config):
+    """Name of the arXiv holiday that cancelled last evening's announcement, or None.
+
+    Announcements happen at 20:00 US Eastern, so a holiday on date D means
+    there is no new feed on the morning (UTC) of D+1.
+    """
+    holidays = {str(k): v for k, v in (config["arxiv_holidays"] or {}).items()}
+    return holidays.get(str(day - datetime.timedelta(days=1)))
+
+
+def feed_status(feed, day):
+    """Returns (status, newest_date): 'empty', 'stale' (older than today) or 'fresh'."""
+    if not feed.entries:
+        return "empty", None
+    dates = [e.published_parsed for e in feed.entries if e.get("published_parsed")]
+    newest = datetime.date(*max(dates)[:3]) if dates else None
+    if newest is not None and newest < day:
+        return "stale", newest
+    return "fresh", newest
+
+
+def report_not_fresh(client, channel_id, config, state, state_file, status, newest,
+                     holiday, attempt, test_mode):
+    """Say why there are no papers: a new message on check 1, replies in that thread later."""
+    now = datetime.datetime.now(datetime.timezone.utc).strftime("%H:%M")
+    retry_times = config["retry_times_utc"]
+    last = attempt >= len(retry_times) + 1
+
+    if status == "empty":
+        reason = "the feed is still empty"
+    else:
+        reason = f"the newest papers in the feed are from {newest.strftime('%a %d %b')}"
+
+    if holiday:
+        if attempt != 1:
+            return  # the first check already explained the holiday
+        text = (f"No new arXiv announcement last night: arXiv holiday ({holiday}). "
+                "The next feed is expected tomorrow morning.")
+    elif attempt == 1:
+        text = (f"arXiv hasn't published today's papers yet ({reason}). "
+                f"I'll check again at {' and '.join(retry_times)} UTC.")
+    elif not last:
+        text = f"Checked again at {now} UTC: still not updated ({reason})."
+    else:
+        text = (f"Checked again at {now} UTC: still not updated ({reason}). "
+                "That was the last check today. arXiv may have postponed today's mailing, "
+                "see status.arxiv.org. I'll try again tomorrow.")
+
+    ts = send_message(client, channel_id, text, thread_ts=state["warning_ts"], test_mode=test_mode)
+    if state["warning_ts"] is None:
+        state["warning_ts"] = ts
+        save_state(state_file, state)
+
+
+def finish_day(client, channel_id, state, state_file, test_mode):
+    """Mark today as done. If a 'not updated yet' message exists, reply that the feed is here."""
+    if state["warning_ts"]:
+        now = datetime.datetime.now(datetime.timezone.utc).strftime("%H:%M")
+        send_message(client, channel_id,
+                     f"The feed is available now (checked {now} UTC). Today's papers are in the channel.",
+                     thread_ts=state["warning_ts"], test_mode=test_mode)
+    state["done"] = True
+    save_state(state_file, state)
+    
 # --------------------------------------------------------------------------- #
 # Main
 # --------------------------------------------------------------------------- #
@@ -284,6 +387,12 @@ def parse_args():
     parser.add_argument("--no-abstract", action="store_true", help="Don't post abstracts in a thread.")
     parser.add_argument("--force-empty", action="store_true", help="Pretend nothing matched (for testing).")
     parser.add_argument("--log-file", help="Also write the log to this file.")
+    parser.add_argument("--attempt", type=int,
+                        help="Which check of the day this is (1, 2, 3). Cron sets this; leave out for a manual run.")
+    parser.add_argument("--force", action="store_true",
+                        help="Ignore today's state file (post again).")
+    parser.add_argument("--date", type=datetime.date.fromisoformat,
+                        help="Pretend today is this date, YYYY-MM-DD (for testing).")
     return parser.parse_args()
 
 
@@ -315,18 +424,30 @@ def main():
         from slack_sdk import WebClient
         client = WebClient(token=token)
 
+    today = args.date or today_utc()
+    state_file = None if args.test else state_path(today, args.test_channel)
+    state = new_state() if args.force else load_state(state_file)
+    if state["done"]:
+        logging.info("DECISION: today's papers were already posted. Nothing to do.")
+        return
     url = feed_url(config["categories"])
     try:
         feed, response = get_rss_feed(url)
     except Exception as e:
         logging.error(f"DECISION: fetch failed: {e}")
         raise
+        
     log_feed_details(feed, response)
-
-    # arXiv publishes nothing on weekends and holidays: then the feed is empty and we stay quiet.
-    if not feed.entries:
-        save_debug_copy(response.content, "empty")
-        logging.info(f"DECISION: feed empty ({url}). Nothing posted.")
+    status, newest = feed_status(feed, today)
+    holiday = holiday_name(today, config)
+    # An outdated feed is not posted, unless you use --force.
+    if status == "empty" or (status == "stale" and not args.force):
+        save_debug_copy(response.content, status)
+        logging.info(f"DECISION: feed {status} (newest={newest}, holiday={holiday}, "
+                     f"attempt={args.attempt}).")
+        if args.attempt:
+            report_not_fresh(client, channel_id, config, state, state_file, status, newest,
+                             holiday, args.attempt, args.test)
         return
 
     patterns = build_keyword_patterns(config)
@@ -339,10 +460,13 @@ def main():
             if config["quotes"]:
                 message += f"\n_{random.choice(config['quotes'])}_"
             send_message(client, channel_id, message, test_mode=args.test)
+        finish_day(client, channel_id, state, state_file, args.test)
         return
 
     posted, failed = 0, []
     for paper, keywords in papers:
+        if paper["id"] in state["posted_ids"]:
+            continue  # an earlier run already posted this one
         try:
             message = format_paper_message(paper, config["max_authors"])
             thread_ts = send_message(client, channel_id, message, test_mode=args.test)
@@ -353,6 +477,8 @@ def main():
 
             logging.info(f"Posted {paper['id']}: {paper['title']}")
             posted += 1
+            state["posted_ids"].append(paper["id"])
+            save_state(state_file, state)
         except Exception as e:  # one failing paper shouldn't stop the rest
             # Slack errors carry a short code like 'not_in_channel' in e.response.
             reason = e.response.get("error") if hasattr(e, "response") else e
@@ -364,6 +490,7 @@ def main():
         logging.error(f"{summary}: {', '.join(sorted(set(failed)))}")
         sys.exit(1)
     logging.info(summary)
+    finish_day(client, channel_id, state, state_file, args.test)
 
 
 if __name__ == "__main__":
