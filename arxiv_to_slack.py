@@ -25,6 +25,7 @@ import random
 import re
 import sys
 import time
+import unicodedata
 
 import feedparser
 import requests
@@ -51,6 +52,11 @@ DEFAULT_CONFIG = {
     "extra_quotes_file": None,
     "arxiv_holidays": {},
     "retry_times_utc": ["08:30", "11:00"],
+    "astroflash_team": [],
+    "author_aliases": {},
+    "reaction_emoji": None,
+    "reaction_top_n": 3,
+    "reaction_min_authors": 1,
 }
 
 
@@ -179,9 +185,60 @@ def clean_abstract(description):
     return re.sub(r"\s+", " ", html.unescape(text)).strip()
 
 
+LATEX_ACCENTS = {"'": "\u0301", "`": "\u0300", "^": "\u0302", '"': "\u0308",
+                 "~": "\u0303", "=": "\u0304", ".": "\u0307",
+                 "c": "\u0327", "v": "\u030c", "u": "\u0306", "H": "\u030b", "k": "\u0328"}
+LATEX_LETTERS = {"o": "ø", "O": "Ø", "l": "ł", "L": "Ł", "ss": "ß", "ae": "æ", "AE": "Æ"}
+PLAIN_LETTERS = str.maketrans({"ø": "o", "Ø": "O", "ł": "l", "Ł": "L", "đ": "d", "Đ": "D",
+                               "ß": "ss", "æ": "ae", "Æ": "AE"})
+
+
+def latex_to_unicode(text):
+    """Turn LaTeX accents into normal letters: "Dant\\'e M. Hewitt" -> "Danté M. Hewitt"."""
+    if "\\" not in text and "{" not in text:
+        return text
+    text = re.sub(r"\\([ij])(?![A-Za-z])", lambda m: m.group(1), text)  # dotless i, j
+    text = re.sub(r"""\\(['`^"~=.])\s*\{?([A-Za-z])\}?""",
+                  lambda m: m.group(2) + LATEX_ACCENTS[m.group(1)], text)
+    text = re.sub(r"\\([cvuHk])\s*\{?([A-Za-z])\}?",
+                  lambda m: m.group(2) + LATEX_ACCENTS[m.group(1)], text)
+    text = re.sub(r"\\(ss|ae|AE|o|O|l|L)(?![A-Za-z])", lambda m: LATEX_LETTERS[m.group(1)], text)
+    text = text.replace("{", "").replace("}", "")
+    return unicodedata.normalize("NFC", text)
+
+
+def name_key(name):
+    """(surname, first initial) of 'Dante M. Hewitt', 'C. Bassa' or 'Inés Pastor-Marazuela'.
+
+    Case, accents, dots and hyphens are ignored. The surname is the last word
+    longer than one letter, so trailing initials ('Sachin Pradeep E. T.') are skipped.
+    """
+    text = latex_to_unicode(name).translate(PLAIN_LETTERS)
+    text = unicodedata.normalize("NFKD", text)
+    text = "".join(c for c in text if not unicodedata.combining(c))
+    words = [w for w in re.sub(r"[.\-']", " ", text).casefold().split() if w.isalpha()]
+    surnames = [w for w in words if len(w) > 1]
+    if not surnames:
+        return None
+    return surnames[-1], words[0][0]
+
+
+def build_team_keys(config):
+    """The set of (surname, initial) pairs of everyone on the team, plus aliases."""
+    names = list(config["astroflash_team"] or [])
+    for alternatives in (config["author_aliases"] or {}).values():
+        names += alternatives
+    return {key for key in map(name_key, names) if key}
+
+
+def team_authors_in_top(authors, team_keys, config):
+    """Team members among the first reaction_top_n authors of a paper."""
+    top = authors[:config["reaction_top_n"]]
+    return [a for a in top if name_key(a) in team_keys]
+
 def get_authors(entry):
     # The new feed puts all authors in one comma-separated <dc:creator>.
-    authors = html.unescape(entry.get("author", "")).replace(" and ", ", ")
+    authors = latex_to_unicode(html.unescape(entry.get("author", ""))).replace(" and ", ", ")
     return [a.strip() for a in authors.split(",") if a.strip()]
 
 
@@ -259,7 +316,20 @@ def format_abstract_message(paper, keywords):
         abstract = abstract[:room - 1].rsplit(" ", 1)[0] + "…"
     return header + abstract
 
-
+def add_reaction(client, channel_id, ts, emoji, test_mode=False):
+    """React to a message. A failing reaction is logged and never stops the posting."""
+    if test_mode:
+        print(f"    [reaction :{emoji}:]\n")
+        return
+    try:
+        client.reactions_add(channel=channel_id, timestamp=ts, name=emoji)
+    except Exception as e:
+        reason = e.response.get("error") if hasattr(e, "response") else e
+        if reason == "missing_scope":
+            reason = "missing_scope, the Slack app needs the reactions:write scope"
+        if reason != "already_reacted":
+            logging.warning(f"Could not add reaction :{emoji}: ({reason})")
+            
 def send_message(client, channel_id, message, thread_ts=None, test_mode=False):
     """Post to Slack, or print when test_mode is on. Returns the message timestamp."""
     if test_mode:
@@ -451,6 +521,7 @@ def main():
         return
 
     patterns = build_keyword_patterns(config)
+    team_keys = build_team_keys(config)
     papers = [] if args.force_empty else find_matching_papers(feed, config, patterns)
     logging.info(f"DECISION: feed has {len(feed.entries)} papers, {len(papers)} matched.")
 
@@ -470,7 +541,12 @@ def main():
         try:
             message = format_paper_message(paper, config["max_authors"])
             thread_ts = send_message(client, channel_id, message, test_mode=args.test)
-
+            team = team_authors_in_top(paper["authors"], team_keys, config)
+            if config["reaction_emoji"] and len(team) >= config["reaction_min_authors"]:
+                logging.info(f"Team authors in top {config['reaction_top_n']}: {', '.join(team)}")
+                add_reaction(client, channel_id, thread_ts, config["reaction_emoji"],
+                             test_mode=args.test)
+                             
             if config["post_abstract"] and not args.no_abstract and paper["abstract"]:
                 send_message(client, channel_id, format_abstract_message(paper, keywords),
                              thread_ts=thread_ts, test_mode=args.test)
