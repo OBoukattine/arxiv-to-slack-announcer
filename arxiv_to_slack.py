@@ -316,19 +316,23 @@ def format_abstract_message(paper, keywords):
         abstract = abstract[:room - 1].rsplit(" ", 1)[0] + "…"
     return header + abstract
 
-def add_reaction(client, channel_id, ts, emoji, test_mode=False):
-    """React to a message. A failing reaction is logged and never stops the posting."""
-    if test_mode:
-        print(f"    [reaction :{emoji}:]\n")
-        return
-    try:
-        client.reactions_add(channel=channel_id, timestamp=ts, name=emoji)
-    except Exception as e:
-        reason = e.response.get("error") if hasattr(e, "response") else e
-        if reason == "missing_scope":
-            reason = "missing_scope, the Slack app needs the reactions:write scope"
-        if reason != "already_reacted":
-            logging.warning(f"Could not add reaction :{emoji}: ({reason})")
+def add_reaction(client, channel_id, ts, emojis, test_mode=False):
+    """React with one emoji or a list of emoji. A failing reaction is logged and never stops the posting."""
+    if isinstance(emojis, str):
+        emojis = [emojis]
+    for emoji in emojis:
+        if test_mode:
+            print(f"    [reaction :{emoji}:]\n")
+            continue
+        try:
+            client.reactions_add(channel=channel_id, timestamp=ts, name=emoji)
+        except Exception as e:
+            reason = e.response.get("error") if hasattr(e, "response") else e
+            if reason == "missing_scope":
+                reason = "missing_scope, the Slack app needs the reactions:write scope"
+            if reason != "already_reacted":
+                logging.warning(f"Could not add reaction :{emoji}: ({reason})")
+        time.sleep(0.5)  # stay well within Slack's rate limit
             
 def send_message(client, channel_id, message, thread_ts=None, test_mode=False):
     """Post to Slack, or print when test_mode is on. Returns the message timestamp."""
