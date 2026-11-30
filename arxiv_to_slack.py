@@ -31,6 +31,8 @@ import yaml
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 RSS_BASE = "https://rss.arxiv.org/rss/"
 SLACK_TEXT_LIMIT = 3000  # max characters in one Slack text block
+DEBUG_DIR = os.path.join(SCRIPT_DIR, "debug")
+DEBUG_KEEP = 7  # how many saved feed copies to keep
 
 DEFAULT_CONFIG = {
     "categories": ["astro-ph"],
@@ -126,7 +128,7 @@ def get_rss_feed(url, retry_delays=(30, 120, 300)):
         try:
             response = requests.get(url, headers={"User-Agent": "arxiv-to-slack"}, timeout=30)
             response.raise_for_status()
-            return feedparser.parse(response.content)
+            return feedparser.parse(response.content), response
         except requests.RequestException as e:
             if attempt == len(retry_delays):
                 logging.error(f"Failed to fetch RSS feed after {attempt + 1} attempts: {e}")
@@ -135,6 +137,34 @@ def get_rss_feed(url, retry_delays=(30, 120, 300)):
             logging.warning(f"RSS fetch failed (attempt {attempt + 1}): {e}. Retrying in {wait}s.")
             time.sleep(wait)
 
+def log_feed_details(feed, response):
+    """Write what arXiv actually sent to the log."""
+    h = response.headers
+    logging.info(f"HTTP {response.status_code}, {len(response.content)} bytes, "
+                 f"Date={h.get('Date')}, Last-Modified={h.get('Last-Modified')}, "
+                 f"Age={h.get('Age')}, ETag={h.get('ETag')}")
+    info = feed.feed
+    logging.info(f"Feed: updated={info.get('updated')}, ttl={info.get('ttl')}, "
+                 f"bozo={feed.bozo}")
+    types = {}
+    for e in feed.entries:
+        t = e.get("arxiv_announce_type", "unknown")
+        types[t] = types.get(t, 0) + 1
+    dates = [e.published_parsed for e in feed.entries if e.get("published_parsed")]
+    newest = time.strftime("%Y-%m-%d", max(dates)) if dates else "n/a"
+    oldest = time.strftime("%Y-%m-%d", min(dates)) if dates else "n/a"
+    logging.info(f"Entries: {len(feed.entries)}, newest={newest}, oldest={oldest}, types={types}")
+
+
+def save_debug_copy(content, reason):
+    """Save the raw feed to debug/ and keep only the last DEBUG_KEEP copies."""
+    os.makedirs(DEBUG_DIR, exist_ok=True)
+    path = os.path.join(DEBUG_DIR, f"feed-{time.strftime('%Y-%m-%d-%H%M')}-{reason}.xml")
+    with open(path, "wb") as f:
+        f.write(content)
+    for name in sorted(os.listdir(DEBUG_DIR))[:-DEBUG_KEEP]:
+        os.remove(os.path.join(DEBUG_DIR, name))
+    logging.info(f"Saved raw feed to {path}")
 
 def clean_abstract(description):
     # New arXiv descriptions start with "arXiv:2411.01234v1 Announce Type: new Abstract: ..."
@@ -278,22 +308,30 @@ def main():
     if not args.test:
         token = os.environ.get("SLACK_BOT_TOKEN_arxiv")
         if not token or not channel_id:
-            sys.exit("Set SLACK_BOT_TOKEN_arxiv and SLACK_CHANNEL_ID (in .env or your environment), "
-                     "or use --test to print instead of posting.")
+            message = ("Set SLACK_BOT_TOKEN_arxiv and SLACK_CHANNEL_ID (in .env or your environment), "
+                       "or use --test to print instead of posting.")
+            logging.error(message)
+            sys.exit(message)
         from slack_sdk import WebClient
         client = WebClient(token=token)
 
     url = feed_url(config["categories"])
-    feed = get_rss_feed(url)
+    try:
+        feed, response = get_rss_feed(url)
+    except Exception as e:
+        logging.error(f"DECISION: fetch failed: {e}")
+        raise
+    log_feed_details(feed, response)
 
     # arXiv publishes nothing on weekends and holidays: then the feed is empty and we stay quiet.
     if not feed.entries:
-        logging.info(f"No announcement today ({url} is empty). Nothing posted.")
+        save_debug_copy(response.content, "empty")
+        logging.info(f"DECISION: feed empty ({url}). Nothing posted.")
         return
 
     patterns = build_keyword_patterns(config)
     papers = [] if args.force_empty else find_matching_papers(feed, config, patterns)
-    logging.info(f"{len(feed.entries)} papers in feed, {len(papers)} matched.")
+    logging.info(f"DECISION: feed has {len(feed.entries)} papers, {len(papers)} matched.")
 
     if not papers:
         if config["post_when_empty"]:
@@ -303,6 +341,7 @@ def main():
             send_message(client, channel_id, message, test_mode=args.test)
         return
 
+    posted, failed = 0, []
     for paper, keywords in papers:
         try:
             message = format_paper_message(paper, config["max_authors"])
@@ -313,10 +352,18 @@ def main():
                              thread_ts=thread_ts, test_mode=args.test)
 
             logging.info(f"Posted {paper['id']}: {paper['title']}")
+            posted += 1
         except Exception as e:  # one failing paper shouldn't stop the rest
             # Slack errors carry a short code like 'not_in_channel' in e.response.
             reason = e.response.get("error") if hasattr(e, "response") else e
             logging.error(f"Failed to post {paper['id']}: {reason}")
+            failed.append(str(reason))
+
+    summary = f"{len(papers)} matched, {posted} posted, {len(failed)} failed"
+    if failed:
+        logging.error(f"{summary}: {', '.join(sorted(set(failed)))}")
+        sys.exit(1)
+    logging.info(summary)
 
 
 if __name__ == "__main__":
