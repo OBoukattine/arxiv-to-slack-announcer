@@ -8,3 +8,4 @@ quotes.private.yaml
 .pytest_cache/
 debug/
 state/
+refresh_log*.csv

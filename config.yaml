@@ -74,7 +74,7 @@ arxiv_holidays:
 
 # Times (UTC) of the second and third check, only used in the messages.
 # Keep in sync with the crontab (06:00 is the first check).
-retry_times_utc: ["08:30", "11:00"]
+retry_times_utc: ["08:30", "09:30", "11:00"]
 
 # Slack reaction on papers with AstroFlash members among the first authors.
 # Emoji name without colons. Surname + first initial are compared, so
