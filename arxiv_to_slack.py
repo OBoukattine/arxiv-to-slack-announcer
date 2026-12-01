@@ -16,7 +16,10 @@ next to this script.
 """
 
 import argparse
+import collections
+import csv
 import datetime
+import email.utils
 import html
 import json
 import logging
@@ -26,6 +29,7 @@ import re
 import sys
 import time
 import unicodedata
+from zoneinfo import ZoneInfo
 
 import feedparser
 import requests
@@ -38,6 +42,22 @@ DEBUG_DIR = os.path.join(SCRIPT_DIR, "debug")
 DEBUG_KEEP = 7  # how many saved feed copies to keep
 STATE_DIR = os.path.join(SCRIPT_DIR, "state")
 STATE_KEEP = 30  # how many daily state files to keep
+DAILY_LOG_FIELDS = [
+    "date",               # UTC date of the morning check
+    "outcome",            # on_time, late, missed, holiday, post_failed
+    "found_attempt",      # which check found the new feed (1-4, or 'manual')
+    "checked_at_utc",     # time of that check
+    "previous_check_utc", # time of the check before it (the feed appeared in between)
+    "feed_updated_utc",   # Last-Modified header sent by arXiv
+    "minutes_waiting",    # how long the new feed sat there before we picked it up
+    "feed_entries",       # papers in the feed (all types)
+    "new_entries",        # papers with announce type 'new'
+    "matched",            # papers that matched a keyword
+    "posted",             # papers posted to Slack
+    "failed",             # papers that failed to post
+    "team_papers",        # matched papers with a team member among the first authors
+    "keywords",           # how often each keyword matched, e.g. 'FRB:3; magnetar:1'
+]
 
 DEFAULT_CONFIG = {
     "categories": ["astro-ph"],
@@ -51,7 +71,10 @@ DEFAULT_CONFIG = {
     "quotes": [],
     "extra_quotes_file": None,
     "arxiv_holidays": {},
-    "retry_times_utc": ["08:30", "11:00"],
+    "retry_times_utc": ["08:30", "09:30", "11:00"],
+    # Times in Slack messages are shown in these zones (label: IANA zone name).
+    # The first one is the main one, the others go in brackets.
+    "display_timezones": {"Amsterdam": "Europe/Amsterdam", "Montreal": "America/Toronto"},
     "astroflash_team": [],
     "author_aliases": {},
     "reaction_emoji": None,
@@ -334,15 +357,20 @@ def add_reaction(client, channel_id, ts, emojis, test_mode=False):
                 logging.warning(f"Could not add reaction :{emoji}: ({reason})")
         time.sleep(0.5)  # stay well within Slack's rate limit
             
-def send_message(client, channel_id, message, thread_ts=None, test_mode=False):
-    """Post to Slack, or print when test_mode is on. Returns the message timestamp."""
+def send_message(client, channel_id, message, thread_ts=None, test_mode=False, broadcast=False):
+    """Post to Slack, or print when test_mode is on. Returns the message timestamp.
+
+    broadcast=True makes a thread reply also show up in the channel itself.
+    """
     if test_mode:
-        print(("    ↳ " if thread_ts else "") + message + "\n")
+        prefix = ("    ↳ " + ("[also sent to channel] " if broadcast else "")) if thread_ts else ""
+        print(prefix + message + "\n")
         return "test"
     response = client.chat_postMessage(
         channel=channel_id,
         text=message,
         thread_ts=thread_ts,
+        reply_broadcast=bool(thread_ts and broadcast),
         unfurl_links=False,   # no link previews
         unfurl_media=False,
     )
@@ -352,12 +380,71 @@ def send_message(client, channel_id, message, thread_ts=None, test_mode=False):
 # --------------------------------------------------------------------------- #
 # Daily state, holidays and feed freshness
 # --------------------------------------------------------------------------- #
+def now_utc():
+    return datetime.datetime.now(datetime.timezone.utc)
+
+
 def today_utc():
-    return datetime.datetime.now(datetime.timezone.utc).date()
+    return now_utc().date()
+
+
+def utc_on(day, hhmm):
+    """'09:30' on the given date, as a UTC datetime."""
+    hour, minute = map(int, hhmm.split(":"))
+    return datetime.datetime(day.year, day.month, day.day, hour, minute,
+                             tzinfo=datetime.timezone.utc)
+
+
+def join_and(items):
+    items = list(items)
+    return items[0] if len(items) == 1 else ", ".join(items[:-1]) + " and " + items[-1]
+
+
+def format_times(moments, config):
+    """UTC datetimes in local time, e.g. '10:30 and 12:00 Amsterdam (04:30 and 06:00 Montreal)'."""
+    zones = list((config["display_timezones"] or {"UTC": "UTC"}).items())
+    parts = [f"{join_and(m.astimezone(ZoneInfo(tz)).strftime('%H:%M') for m in moments)} {label}"
+             for label, tz in zones]
+    return parts[0] + (f" ({', '.join(parts[1:])})" if len(parts) > 1 else "")
+
+
+def feed_modified(response):
+    """The feed's Last-Modified header as a UTC datetime, or None."""
+    value = response.headers.get("Last-Modified") if response is not None else None
+    try:
+        return email.utils.parsedate_to_datetime(value).astimezone(datetime.timezone.utc)
+    except (TypeError, ValueError):
+        return None
+
+
+def stamp(moment):
+    """UTC datetime as 'YYYY-MM-DD HH:MM', or '' for None."""
+    return moment.strftime("%Y-%m-%d %H:%M") if moment else ""
+
+
+def daily_log_path(test_channel):
+    return os.path.join(SCRIPT_DIR, "refresh_log-test.csv" if test_channel else "refresh_log.csv")
+
+
+def write_daily_log(path, row):
+    """One row per day in a CSV file. A later run on the same day replaces that day's row."""
+    if not path:
+        return  # --test runs don't log
+    rows = []
+    if os.path.exists(path):
+        with open(path, newline="", encoding="utf-8") as f:
+            rows = [r for r in csv.DictReader(f) if r.get("date") != row["date"]]
+    rows.append(row)
+    rows.sort(key=lambda r: r["date"])
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=DAILY_LOG_FIELDS, restval="", extrasaction="ignore")
+        writer.writeheader()
+        writer.writerows(rows)
+    logging.info(f"Daily log: {row.get('outcome')} written to {path}")
 
 
 def new_state():
-    return {"done": False, "posted_ids": [], "warning_ts": None}
+    return {"done": False, "posted_ids": [], "warning_ts": None, "last_check": None}
 
 
 def state_path(day, test_channel):
@@ -405,16 +492,29 @@ def feed_status(feed, day):
 
 
 def report_not_fresh(client, channel_id, config, state, state_file, status, newest,
-                     holiday, attempt, test_mode):
+                     holiday, attempt, day, test_mode, modified=None, log_path=None, row=None):
     """Say why there are no papers: a new message on check 1, replies in that thread later."""
-    now = datetime.datetime.now(datetime.timezone.utc).strftime("%H:%M")
+    checked = now_utc()
+    now = format_times([checked], config)
     retry_times = config["retry_times_utc"]
     last = attempt >= len(retry_times) + 1
+    previous = state.get("last_check")
+    state["last_check"] = checked.isoformat()  # so finish_day can say when the feed appeared
+    save_state(state_file, state)
+    if row is not None and previous:
+        row["previous_check_utc"] = stamp(datetime.datetime.fromisoformat(previous))
 
     if status == "empty":
         reason = "the feed is still empty"
     else:
         reason = f"the newest papers in the feed are from {newest.strftime('%a %d %b')}"
+
+    if row is not None and ((holiday and attempt == 1) or (last and not holiday)):
+        # The feed still holds an earlier day's papers, so its counts would mislead here.
+        row.update(outcome="holiday" if holiday else "missed", found_attempt="",
+                   feed_entries="", new_entries="",
+                   checked_at_utc=stamp(checked), feed_updated_utc=stamp(modified))
+        write_daily_log(log_path, row)
 
     if holiday:
         if attempt != 1:
@@ -423,11 +523,11 @@ def report_not_fresh(client, channel_id, config, state, state_file, status, newe
                 "The next feed is expected tomorrow morning.")
     elif attempt == 1:
         text = (f"arXiv hasn't published today's papers yet ({reason}). "
-                f"I'll check again at {' and '.join(retry_times)} UTC.")
+                f"I'll check again at {format_times([utc_on(day, t) for t in retry_times], config)}.")
     elif not last:
-        text = f"Checked again at {now} UTC: still not updated ({reason})."
+        text = f"Checked again at {now}: still not updated ({reason})."
     else:
-        text = (f"Checked again at {now} UTC: still not updated ({reason}). "
+        text = (f"Checked again at {now}: still not updated ({reason}). "
                 "That was the last check today. arXiv may have postponed today's mailing, "
                 "see status.arxiv.org. I'll try again tomorrow.")
 
@@ -437,13 +537,36 @@ def report_not_fresh(client, channel_id, config, state, state_file, status, newe
         save_state(state_file, state)
 
 
-def finish_day(client, channel_id, state, state_file, test_mode):
-    """Mark today as done. If a 'not updated yet' message exists, reply that the feed is here."""
+def finish_day(client, channel_id, config, state, state_file, response, test_mode,
+               log_path=None, row=None, outcome=None):
+    """Mark today as done. If a 'not updated yet' message exists, reply that the feed is here.
+
+    That reply is also sent to the channel, so people see that arXiv has caught up.
+    """
+    now = now_utc()
+    previous = state.get("last_check")
+    previous = datetime.datetime.fromisoformat(previous) if previous else None
+    modified = feed_modified(response)
+
+    if row is not None:
+        row.update(outcome=outcome or ("late" if state["warning_ts"] else "on_time"),
+                   checked_at_utc=stamp(now), previous_check_utc=stamp(previous),
+                   feed_updated_utc=stamp(modified))
+        if modified and modified <= now:
+            row["minutes_waiting"] = round((now - modified).total_seconds() / 60)
+        write_daily_log(log_path, row)
+    if outcome == "post_failed":
+        return  # not done: the next check tries the failed papers again
+
     if state["warning_ts"]:
-        now = datetime.datetime.now(datetime.timezone.utc).strftime("%H:%M")
-        send_message(client, channel_id,
-                     f"The feed is available now (checked {now} UTC). Today's papers are in the channel.",
-                     thread_ts=state["warning_ts"], test_mode=test_mode)
+        text = ":white_check_mark: *arXiv has updated: today's papers are in the channel.*\n"
+        if modified and (previous is None or previous <= modified <= now):
+            text += f"The feed was updated at {format_times([modified], config)}, "
+        elif previous:
+            text += f"The feed was updated after the check at {format_times([previous], config)}, "
+        text += f"and this check at {format_times([now], config)} picked it up."
+        send_message(client, channel_id, text, thread_ts=state["warning_ts"],
+                     test_mode=test_mode, broadcast=True)
     state["done"] = True
     save_state(state_file, state)
     
@@ -462,7 +585,7 @@ def parse_args():
     parser.add_argument("--force-empty", action="store_true", help="Pretend nothing matched (for testing).")
     parser.add_argument("--log-file", help="Also write the log to this file.")
     parser.add_argument("--attempt", type=int,
-                        help="Which check of the day this is (1, 2, 3). Cron sets this; leave out for a manual run.")
+                        help="Which check of the day this is (1, 2, 3, 4). Cron sets this; leave out for a manual run.")
     parser.add_argument("--force", action="store_true",
                         help="Ignore today's state file (post again).")
     parser.add_argument("--date", type=datetime.date.fromisoformat,
@@ -514,6 +637,10 @@ def main():
     log_feed_details(feed, response)
     status, newest = feed_status(feed, today)
     holiday = holiday_name(today, config)
+    log_path = None if args.test else daily_log_path(args.test_channel)
+    row = {"date": today.isoformat(), "found_attempt": args.attempt or "manual",
+           "feed_entries": len(feed.entries),
+           "new_entries": sum(e.get("arxiv_announce_type") == "new" for e in feed.entries)}
     # An outdated feed is not posted, unless you use --force.
     if status == "empty" or (status == "stale" and not args.force):
         save_debug_copy(response.content, status)
@@ -521,13 +648,19 @@ def main():
                      f"attempt={args.attempt}).")
         if args.attempt:
             report_not_fresh(client, channel_id, config, state, state_file, status, newest,
-                             holiday, args.attempt, args.test)
+                             holiday, args.attempt, today, args.test,
+                             feed_modified(response), log_path, row)
         return
 
     patterns = build_keyword_patterns(config)
     team_keys = build_team_keys(config)
     papers = [] if args.force_empty else find_matching_papers(feed, config, patterns)
     logging.info(f"DECISION: feed has {len(feed.entries)} papers, {len(papers)} matched.")
+    keyword_counts = collections.Counter(k for _, keywords in papers for k in keywords)
+    row.update(matched=len(papers), posted=0, failed=0,
+               team_papers=sum(len(team_authors_in_top(p["authors"], team_keys, config))
+                               >= config["reaction_min_authors"] for p, _ in papers),
+               keywords="; ".join(f"{k}:{n}" for k, n in keyword_counts.most_common()))
 
     if not papers:
         if config["post_when_empty"]:
@@ -535,7 +668,7 @@ def main():
             if config["quotes"]:
                 message += f"\n_{random.choice(config['quotes'])}_"
             send_message(client, channel_id, message, test_mode=args.test)
-        finish_day(client, channel_id, state, state_file, args.test)
+        finish_day(client, channel_id, config, state, state_file, response, args.test, log_path, row)
         return
 
     posted, failed = 0, []
@@ -566,11 +699,14 @@ def main():
             failed.append(str(reason))
 
     summary = f"{len(papers)} matched, {posted} posted, {len(failed)} failed"
+    row.update(posted=len(state["posted_ids"]) if state_file else posted, failed=len(failed))
     if failed:
         logging.error(f"{summary}: {', '.join(sorted(set(failed)))}")
+        finish_day(client, channel_id, config, state, state_file, response, args.test,
+                   log_path, row, outcome="post_failed")
         sys.exit(1)
     logging.info(summary)
-    finish_day(client, channel_id, state, state_file, args.test)
+    finish_day(client, channel_id, config, state, state_file, response, args.test, log_path, row)
 
 
 if __name__ == "__main__":
