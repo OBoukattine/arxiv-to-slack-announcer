@@ -29,7 +29,10 @@ import re
 import sys
 import time
 import unicodedata
-from zoneinfo import ZoneInfo
+try:
+    from zoneinfo import ZoneInfo
+except ImportError:  # Python < 3.9: pip install backports.zoneinfo tzdata
+    from backports.zoneinfo import ZoneInfo
 
 import feedparser
 import requests
@@ -48,7 +51,7 @@ DAILY_LOG_FIELDS = [
     "found_attempt",      # which check found the new feed (1-4, or 'manual')
     "checked_at_utc",     # time of that check
     "previous_check_utc", # time of the check before it (the feed appeared in between)
-    "feed_updated_utc",   # Last-Modified header sent by arXiv
+    "feed_updated_utc",   # when arXiv rebuilt the feed (its lastBuildDate)
     "minutes_waiting",    # how long the new feed sat there before we picked it up
     "feed_entries",       # papers in the feed (all types)
     "new_entries",        # papers with announce type 'new'
@@ -408,8 +411,15 @@ def format_times(moments, config):
     return parts[0] + (f" ({', '.join(parts[1:])})" if len(parts) > 1 else "")
 
 
-def feed_modified(response):
-    """The feed's Last-Modified header as a UTC datetime, or None."""
+def feed_updated(feed, response):
+    """When arXiv last rebuilt the feed, as a UTC datetime, or None.
+
+    Taken from the feed's own <lastBuildDate> (arXiv doesn't send a
+    Last-Modified header); the header is only a fallback.
+    """
+    parsed = feed.feed.get("updated_parsed") if feed is not None else None
+    if parsed:
+        return datetime.datetime(*parsed[:6], tzinfo=datetime.timezone.utc)
     value = response.headers.get("Last-Modified") if response is not None else None
     try:
         return email.utils.parsedate_to_datetime(value).astimezone(datetime.timezone.utc)
@@ -537,7 +547,7 @@ def report_not_fresh(client, channel_id, config, state, state_file, status, newe
         save_state(state_file, state)
 
 
-def finish_day(client, channel_id, config, state, state_file, response, test_mode,
+def finish_day(client, channel_id, config, state, state_file, modified, test_mode,
                log_path=None, row=None, outcome=None):
     """Mark today as done. If a 'not updated yet' message exists, reply that the feed is here.
 
@@ -546,7 +556,6 @@ def finish_day(client, channel_id, config, state, state_file, response, test_mod
     now = now_utc()
     previous = state.get("last_check")
     previous = datetime.datetime.fromisoformat(previous) if previous else None
-    modified = feed_modified(response)
 
     if row is not None:
         row.update(outcome=outcome or ("late" if state["warning_ts"] else "on_time"),
@@ -637,6 +646,7 @@ def main():
     log_feed_details(feed, response)
     status, newest = feed_status(feed, today)
     holiday = holiday_name(today, config)
+    modified = feed_updated(feed, response)
     log_path = None if args.test else daily_log_path(args.test_channel)
     row = {"date": today.isoformat(), "found_attempt": args.attempt or "manual",
            "feed_entries": len(feed.entries),
@@ -649,7 +659,7 @@ def main():
         if args.attempt:
             report_not_fresh(client, channel_id, config, state, state_file, status, newest,
                              holiday, args.attempt, today, args.test,
-                             feed_modified(response), log_path, row)
+                             modified, log_path, row)
         return
 
     patterns = build_keyword_patterns(config)
@@ -668,7 +678,7 @@ def main():
             if config["quotes"]:
                 message += f"\n_{random.choice(config['quotes'])}_"
             send_message(client, channel_id, message, test_mode=args.test)
-        finish_day(client, channel_id, config, state, state_file, response, args.test, log_path, row)
+        finish_day(client, channel_id, config, state, state_file, modified, args.test, log_path, row)
         return
 
     posted, failed = 0, []
@@ -702,11 +712,11 @@ def main():
     row.update(posted=len(state["posted_ids"]) if state_file else posted, failed=len(failed))
     if failed:
         logging.error(f"{summary}: {', '.join(sorted(set(failed)))}")
-        finish_day(client, channel_id, config, state, state_file, response, args.test,
+        finish_day(client, channel_id, config, state, state_file, modified, args.test,
                    log_path, row, outcome="post_failed")
         sys.exit(1)
     logging.info(summary)
-    finish_day(client, channel_id, config, state, state_file, response, args.test, log_path, row)
+    finish_day(client, channel_id, config, state, state_file, modified, args.test, log_path, row)
 
 
 if __name__ == "__main__":
