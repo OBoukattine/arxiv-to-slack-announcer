@@ -575,7 +575,7 @@ def finish_day(client, channel_id, config, state, state_file, modified, test_mod
             text += f"The feed was updated after the check at {format_times([previous], config)}, "
         text += f"and this check at {format_times([now], config)} picked it up."
         send_message(client, channel_id, text, thread_ts=state["warning_ts"],
-                     test_mode=test_mode, broadcast=True)
+                     test_mode=test_mode, broadcast=False)
     state["done"] = True
     save_state(state_file, state)
     
