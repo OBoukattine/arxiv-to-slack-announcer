@@ -1,0 +1,34 @@
+# Congratulation remarks for papers by group members.
+# The bot picks a random line from "any" plus the list for the paper's type
+# (new, cross or replace). Add, edit or remove lines freely.
+
+any:
+  - The arXiv bot congratulates you on this fine day with your paper.
+  - We celebrate each step, not just publishing. Great job!
+  - The arXiv bot can't read the paper, but it's still proud of you.
+  - The dispersion measure of this achievement is off the charts.
+  - Brighter than a repeating FRB, and a lot more predictable.
+  - Somewhere a referee is sharpening their pencil. Enjoy the moment first.
+  - Signal-to-noise of this news is very high.
+  - The bot ran a single-pulse search and found you.
+  - No RFI here, just pure science.
+  - Peer review is temporary, arXiv is forever.
+  - Another one for the ADS profile. The bot approves.
+  - This calls for cake. The bot can't eat cake, so you get its slice too.
+  - Even the cron job woke up excited for this one.
+  - The bot added this to its list of favourite PDFs. It's a short list.
+
+new:
+  - First light for this paper!
+  - Hot off the press, still warm from LaTeX.
+  - A new source on arXiv. Confirmed, not a glitch.
+
+cross:
+  - Cross-listed, so twice the audience. The bot did the maths.
+  - Spreading science across categories, like a burst across the band.
+
+replace:
+  - Every version counts. Science is a series of slightly better PDFs.
+  - v2, now with fewer typos and more truth.
+  - The referee spoke, you listened, the paper got better.
+  - Revisions are just science doing its homework.

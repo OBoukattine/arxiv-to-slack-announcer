@@ -78,12 +78,13 @@ arxiv_holidays:
 # Keep in sync with the crontab (06:00 is the first check).
 retry_times_utc: ["08:30", "09:30", "11:00"]
 
-# Slack reaction on papers with AstroFlash members among the first authors.
-# Emoji name without colons. Surname + first initial are compared, so
-# "C. Bassa", "Cees J. Bassa" and "Cees Bassa" are the same person.
-reaction_emoji: [a-astroflash, tada, purple_heart, party_blob,]
-reaction_top_n: 3          # look at this many first authors
-reaction_min_authors: 1    # how many of them must be on the team
+# Papers by AstroFlash members are posted (even without a keyword), get these
+# reactions and a congratulations reply (remarks in congrats.yaml).
+# Surname + first initial are compared, so "C. Bassa", "Cees J. Bassa" and
+# "Cees Bassa" are the same person. Emoji names without colons.
+reaction_emoji: [a-astroflash, tada, purple_heart, party_blob, volcano]
+team_author_limit: 5        # empty = every author counts; 3 = only the first three
+reaction_min_authors: 1    # how many team members a paper needs
 
 # Alternative spellings that the surname + initial rule doesn't cover.
 author_aliases:

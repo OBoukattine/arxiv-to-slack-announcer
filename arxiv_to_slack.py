@@ -56,6 +56,7 @@ DAILY_LOG_FIELDS = [
     "feed_entries",       # papers in the feed (all types)
     "new_entries",        # papers with announce type 'new'
     "matched",            # papers that matched a keyword
+    "team_only",          # team papers posted without a keyword match
     "posted",             # papers posted to Slack
     "failed",             # papers that failed to post
     "team_papers",        # matched papers with a team member among the first authors
@@ -81,8 +82,24 @@ DEFAULT_CONFIG = {
     "astroflash_team": [],
     "author_aliases": {},
     "reaction_emoji": None,
-    "reaction_top_n": 3,
     "reaction_min_authors": 1,
+    # Which author positions count for team papers: null = every author,
+    # 3 = only the first three (the ones visible in Slack).
+    "team_author_limit": None,
+    # Papers with a team member (see team_author_limit) are posted even without
+    # a keyword match (any announce type), with a congratulations reply.
+    "congratulate_team": True,
+    # File with congratulation remarks, grouped by paper type (see congrats.yaml).
+    # Without the file, the built-in CONGRATS below are used.
+    "congrats_file": "congrats.yaml",
+}
+
+CONGRATS = {
+    "any": [
+        "The arXiv bot congratulates you on this fine day with your paper.",
+        "We celebrate each step, not just publishing. Great job!",
+        "The arXiv bot can't read the paper, but it's still proud of you.",
+    ],
 }
 
 
@@ -116,6 +133,15 @@ def load_config(path):
         if os.path.exists(extra):
             with open(extra, encoding="utf-8") as f:
                 config["quotes"] = config["quotes"] + (yaml.safe_load(f) or [])
+
+    # Congratulation remarks: {"any": [...], "new": [...], "cross": [...], "replace": [...]}
+    config["congrats"] = CONGRATS
+    congrats_file = config["congrats_file"]
+    if congrats_file:
+        congrats_file = os.path.join(os.path.dirname(os.path.abspath(path)), congrats_file)
+        if os.path.exists(congrats_file):
+            with open(congrats_file, encoding="utf-8") as f:
+                config["congrats"] = yaml.safe_load(f) or CONGRATS
 
     if not config["keywords"] and not config["case_sensitive_keywords"]:
         raise SystemExit("config.yaml needs at least one keyword.")
@@ -257,10 +283,11 @@ def build_team_keys(config):
     return {key for key in map(name_key, names) if key}
 
 
-def team_authors_in_top(authors, team_keys, config):
-    """Team members among the first reaction_top_n authors of a paper."""
-    top = authors[:config["reaction_top_n"]]
-    return [a for a in top if name_key(a) in team_keys]
+def team_authors(authors, team_keys, config):
+    """Team members among the authors (only the first team_author_limit, if set)."""
+    limit = config["team_author_limit"]
+    candidates = authors[:limit] if limit else authors
+    return [a for a in candidates if name_key(a) in team_keys]
 
 def get_authors(entry):
     # The new feed puts all authors in one comma-separated <dc:creator>.
@@ -294,8 +321,13 @@ def entry_to_paper(entry):
     }
 
 
-def find_matching_papers(feed, config, patterns):
-    """Return a list of (paper, matched_keywords), skipping duplicates and unwanted types."""
+def find_matching_papers(feed, config, patterns, team_keys):
+    """Return a list of (paper, matched_keywords, team_authors) to post.
+
+    A paper is posted when it matches a keyword (only for announce_types), or
+    when a team member is among its authors (see team_author_limit; any type,
+    so new papers, cross-lists and new versions all get their moment).
+    """
     seen = set()
     matches = []
     for entry in feed.entries:
@@ -303,11 +335,14 @@ def find_matching_papers(feed, config, patterns):
         if paper["id"] in seen:
             continue
         seen.add(paper["id"])
-        if config["announce_types"] and paper["type"] not in config["announce_types"]:
-            continue
-        keywords = get_matching_keywords(paper["title"] + "\n" + paper["abstract"], patterns)
-        if keywords:
-            matches.append((paper, keywords))
+        keywords = []
+        if not config["announce_types"] or paper["type"] in config["announce_types"]:
+            keywords = get_matching_keywords(paper["title"] + "\n" + paper["abstract"], patterns)
+        team = team_authors(paper["authors"], team_keys, config)
+        if len(team) < config["reaction_min_authors"]:
+            team = []
+        if keywords or (team and config["congratulate_team"]):
+            matches.append((paper, keywords, team))
     return matches
 
 
@@ -326,21 +361,52 @@ def format_authors(authors, max_authors):
     return ", ".join(authors)
 
 
-def format_paper_message(paper, max_authors):
+def format_paper_message(paper, max_authors, team=()):
+    shown = paper["authors"][:max_authors]
+    hidden = [a for a in team if a not in shown]
+    if hidden:  # team members behind "et al.": 'A, B, C, including *X*, *Y* et al.'
+        authors = ", ".join(slack_escape(a) for a in shown)
+        extra = ", ".join(f"*{slack_escape(a)}*" for a in hidden)
+        others = len(paper["authors"]) - len(shown) - len(hidden)
+        if others > 0:
+            authors += f", including {extra} et al."
+        else:  # nobody else left to hide behind 'et al.'
+            authors += f", {extra}"
+    else:
+        authors = slack_escape(format_authors(paper["authors"], max_authors))
     return (f"*Title* : {slack_escape(paper['title'])}\n"
-            f"*Authors* : {slack_escape(format_authors(paper['authors'], max_authors))}\n"
+            f"*Authors* : {authors}\n"
             f"*Published* : {paper['published']}\n"
             f"*Type* : {paper['type']}\n"
             f"*Link* : {paper['link']}\n")
 
 
 def format_abstract_message(paper, keywords):
-    header = f"*Keywords* : {', '.join(keywords)}\nAbstract:\n"
+    if keywords:
+        header = f"*Keywords* : {', '.join(keywords)}\nAbstract:\n"
+    else:
+        header = ("*Keywords* : none (team paper). "
+                  "The arXiv announcer spotted a paper without a keyword!\nAbstract:\n")
     abstract = slack_escape(paper["abstract"])
     room = SLACK_TEXT_LIMIT - len(header) - 1
     if len(abstract) > room:
         abstract = abstract[:room - 1].rsplit(" ", 1)[0] + "…"
     return header + abstract
+
+TYPE_WORDS = {"new": "new paper", "cross": "paper", "replace": "new version",
+              "replace-cross": "new version"}
+
+
+def format_congrats(paper, team, config):
+    """'🎉 Congratulations Omar Ould-Boukattine on your new paper! <random quote>'"""
+    what = TYPE_WORDS.get(paper["type"], "paper")
+    names = join_and([f"*{slack_escape(name)}*" for name in team])
+    pool = config["congrats"] or {}
+    kind = "replace" if paper["type"].startswith("replace") else paper["type"]
+    remarks = list(pool.get("any") or []) + list(pool.get(kind) or [])
+    quote = random.choice(remarks) if remarks else ""
+    return f":tada: Congratulations {names} on your {what}! {quote}".rstrip()
+
 
 def add_reaction(client, channel_id, ts, emojis, test_mode=False):
     """React with one emoji or a list of emoji. A failing reaction is logged and never stops the posting."""
@@ -664,12 +730,14 @@ def main():
 
     patterns = build_keyword_patterns(config)
     team_keys = build_team_keys(config)
-    papers = [] if args.force_empty else find_matching_papers(feed, config, patterns)
-    logging.info(f"DECISION: feed has {len(feed.entries)} papers, {len(papers)} matched.")
-    keyword_counts = collections.Counter(k for _, keywords in papers for k in keywords)
-    row.update(matched=len(papers), posted=0, failed=0,
-               team_papers=sum(len(team_authors_in_top(p["authors"], team_keys, config))
-                               >= config["reaction_min_authors"] for p, _ in papers),
+    papers = [] if args.force_empty else find_matching_papers(feed, config, patterns, team_keys)
+    matched = sum(1 for _, keywords, _ in papers if keywords)
+    team_only = sum(1 for _, keywords, team in papers if team and not keywords)
+    logging.info(f"DECISION: feed has {len(feed.entries)} papers, {matched} matched, "
+                 f"{team_only} more by the team.")
+    keyword_counts = collections.Counter(k for _, keywords, _ in papers for k in keywords)
+    row.update(matched=matched, team_only=team_only, posted=0, failed=0,
+               team_papers=sum(1 for _, _, team in papers if team),
                keywords="; ".join(f"{k}:{n}" for k, n in keyword_counts.most_common()))
 
     if not papers:
@@ -682,20 +750,22 @@ def main():
         return
 
     posted, failed = 0, []
-    for paper, keywords in papers:
+    for paper, keywords, team in papers:
         if paper["id"] in state["posted_ids"]:
             continue  # an earlier run already posted this one
         try:
-            message = format_paper_message(paper, config["max_authors"])
+            message = format_paper_message(paper, config["max_authors"], team)
             thread_ts = send_message(client, channel_id, message, test_mode=args.test)
-            team = team_authors_in_top(paper["authors"], team_keys, config)
-            if config["reaction_emoji"] and len(team) >= config["reaction_min_authors"]:
-                logging.info(f"Team authors in top {config['reaction_top_n']}: {', '.join(team)}")
+            if config["reaction_emoji"] and team:
+                logging.info(f"Team authors: {', '.join(team)}")
                 add_reaction(client, channel_id, thread_ts, config["reaction_emoji"],
                              test_mode=args.test)
                              
             if config["post_abstract"] and not args.no_abstract and paper["abstract"]:
                 send_message(client, channel_id, format_abstract_message(paper, keywords),
+                             thread_ts=thread_ts, test_mode=args.test)
+            if team and config["congratulate_team"]:
+                send_message(client, channel_id, format_congrats(paper, team, config),
                              thread_ts=thread_ts, test_mode=args.test)
 
             logging.info(f"Posted {paper['id']}: {paper['title']}")
@@ -708,7 +778,7 @@ def main():
             logging.error(f"Failed to post {paper['id']}: {reason}")
             failed.append(str(reason))
 
-    summary = f"{len(papers)} matched, {posted} posted, {len(failed)} failed"
+    summary = f"{len(papers)} to post, {posted} posted, {len(failed)} failed"
     row.update(posted=len(state["posted_ids"]) if state_file else posted, failed=len(failed))
     if failed:
         logging.error(f"{summary}: {', '.join(sorted(set(failed)))}")
